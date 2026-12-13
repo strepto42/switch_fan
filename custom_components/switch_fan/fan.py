@@ -14,6 +14,7 @@ from homeassistant.const import (
     CONF_ENTITY_ID,
     SERVICE_TURN_OFF,
     SERVICE_TURN_ON,
+    STATE_OFF,
     STATE_ON,
 )
 from homeassistant.core import HomeAssistant, callback
@@ -164,10 +165,37 @@ class SwitchFan(FanEntity, RestoreEntity):
     def async_update_event_state_callback(self, event: Event[EventStateChangedData]):
         """Watched entity's state has changed."""
         entity_id = event.data["entity_id"]
+        old_state = event.data["old_state"]
         new_state = event.data["new_state"]
         self.entity_states[entity_id] = new_state.state if new_state else None
+        if (
+            old_state is not None
+            and old_state.state == STATE_OFF
+            and new_state is not None
+            and new_state.state == STATE_ON
+        ):
+            self._turn_off_other_speeds(entity_id)
         self._remember_percentage()
         self.async_write_ha_state()
+
+    @callback
+    def _turn_off_other_speeds(self, entity_id: str) -> None:
+        """Keep one speed on when a speed switch is turned on.
+
+        The switch may have been turned on outside the fan, for example at a
+        wall panel. Only a change from off counts: a switch that comes back
+        from unavailable or unknown turns nothing off. An interlocked
+        controller turns the other speeds off by itself.
+        """
+        if self.interlocked:
+            return
+        others = [
+            eid
+            for eid in self.entity_ids
+            if eid != entity_id and self.entity_states.get(eid) == STATE_ON
+        ]
+        if others:
+            self.hass.async_create_task(self.call_service(SERVICE_TURN_OFF, others))
 
     @property
     def percentage(self) -> int | None:

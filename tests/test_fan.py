@@ -15,7 +15,12 @@ from homeassistant.components.switch import (
     SERVICE_TURN_ON as SWITCH_SERVICE_TURN_ON,
 )
 from custom_components.switch_fan.const import DOMAIN
-from homeassistant.const import ATTR_ENTITY_ID, STATE_OFF, STATE_ON
+from homeassistant.const import (
+    ATTR_ENTITY_ID,
+    STATE_OFF,
+    STATE_ON,
+    STATE_UNAVAILABLE,
+)
 from homeassistant.core import HomeAssistant, State
 from homeassistant.setup import async_setup_component
 
@@ -526,3 +531,90 @@ async def test_not_interlocked_turns_other_speeds_off(
     await hass.async_block_till_done()
 
     assert [switch.turn_off_calls for switch in mock_switch_entities] == [1, 0, 1]
+
+
+def three_speeds_off() -> list[list[MockSwitch]]:
+    """Return new low, medium and high switches, all off, for one test."""
+    return [
+        [
+            MockSwitch("switch.low", STATE_OFF),
+            MockSwitch("switch.medium", STATE_OFF),
+            MockSwitch("switch.high", STATE_OFF),
+        ]
+    ]
+
+
+async def _press(hass: HomeAssistant, entity_id: str) -> None:
+    """Turn a speed switch on outside the fan, as a wall panel does."""
+    await hass.services.async_call(
+        SWITCH_DOMAIN,
+        SWITCH_SERVICE_TURN_ON,
+        {ATTR_ENTITY_ID: entity_id},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("mock_switch_entities", three_speeds_off())
+@pytest.mark.usefixtures("setup_hass")
+@pytest.mark.usefixtures("setup_config_entry")
+async def test_panel_press_turns_other_speeds_off(
+    hass: HomeAssistant, mock_switch_entity_ids: list[str]
+) -> None:
+    """A speed turned on outside the fan turns the other speeds off."""
+    for active, percentage in ((0, 33), (1, 66), (2, 100), (0, 33)):
+        await _press(hass, mock_switch_entity_ids[active])
+
+        assert [
+            hass.states.get(entity_id).state for entity_id in mock_switch_entity_ids
+        ] == [STATE_ON if i == active else STATE_OFF for i in range(3)]
+        state = hass.states.get(SWITCH_FAN)
+        assert state.state == STATE_ON
+        assert state.attributes.get(ATTR_PERCENTAGE) == percentage
+
+
+@pytest.mark.parametrize("mock_switch_entities", three_speeds_off())
+@pytest.mark.usefixtures("setup_hass")
+async def test_panel_press_interlocked_leaves_switches(
+    hass: HomeAssistant, mock_switch_entity_ids: list[str]
+) -> None:
+    """With the interlocked option, the fan leaves the switch-off to the controller."""
+    config_entry = MockConfigEntry(
+        data={},
+        domain=DOMAIN,
+        options={
+            "entities": mock_switch_entity_ids,
+            "name": "My switch fan",
+            "interlocked": True,
+        },
+        title="My switch fan",
+    )
+    config_entry.add_to_hass(hass)
+    await hass.config_entries.async_setup(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+    await _press(hass, mock_switch_entity_ids[0])
+    await _press(hass, mock_switch_entity_ids[1])
+
+    assert hass.states.get(mock_switch_entity_ids[0]).state == STATE_ON
+    assert hass.states.get(mock_switch_entity_ids[1]).state == STATE_ON
+
+
+@pytest.mark.parametrize("mock_switch_entities", three_speeds_off())
+@pytest.mark.usefixtures("setup_hass")
+@pytest.mark.usefixtures("setup_config_entry")
+async def test_switch_back_from_unavailable_is_not_a_press(
+    hass: HomeAssistant, mock_switch_entity_ids: list[str]
+) -> None:
+    """A speed switch that comes back on from unavailable turns nothing off."""
+    low, medium, _ = mock_switch_entity_ids
+    await _press(hass, low)
+
+    # The medium switch reconnects and reports on.
+    hass.states.async_set(medium, STATE_UNAVAILABLE)
+    await hass.async_block_till_done()
+    hass.states.async_set(medium, STATE_ON)
+    await hass.async_block_till_done()
+
+    assert hass.states.get(low).state == STATE_ON
+    assert hass.states.get(medium).state == STATE_ON
