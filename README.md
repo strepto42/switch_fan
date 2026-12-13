@@ -33,6 +33,14 @@ Optionally select a device to associate the fan with. The fan is linked to that
 device without taking ownership of it. Changing or clearing the device selection
 updates the association and removes stale devices previously created by the helper.
 
+### Speeds changed outside the fan
+
+Only one speed is on at a time. If a speed switch is turned on outside the fan,
+for example at a wall panel, the fan turns the other speed switches off, so the
+last speed selected wins. A switch that comes back from unavailable or unknown
+does not count as a change. With **Controller turns the previous speed off by
+itself** selected, the fan leaves this to the controller.
+
 ### Controllers that switch speeds themselves
 
 Some fan controllers turn the previous speed off by themselves when you turn on
