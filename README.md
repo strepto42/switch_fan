@@ -41,6 +41,12 @@ last speed selected wins. A switch that comes back from unavailable or unknown
 does not count as a change. With **Controller turns the previous speed off by
 itself** selected, the fan leaves this to the controller.
 
+Some devices, for example Zigbee panels, confirm a change late: after the fan
+turns a speed off, a late report can still say it is on. For 5 seconds after
+the fan turns a switch off, that switch turning on is not taken as a press at
+once. If it is still on when the 5 seconds have passed, it counts as a press
+then.
+
 ### Controllers that switch speeds themselves
 
 Some fan controllers turn the previous speed off by themselves when you turn on

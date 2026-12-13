@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from datetime import datetime
+from functools import partial
 import math
 from typing import Any
 
@@ -23,15 +26,17 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import (
     Event,
     EventStateChangedData,
+    async_call_later,
     async_track_state_change_event,
 )
 from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util import dt as dt_util
 from homeassistant.util.percentage import (
     percentage_to_ranged_value,
     ranged_value_to_percentage,
 )
 
-from .const import ATTR_LAST_PERCENTAGE, CONF_INTERLOCKED
+from .const import ATTR_LAST_PERCENTAGE, CONF_INTERLOCKED, LATE_REPORT_WINDOW
 
 
 async def async_setup_entry(
@@ -93,6 +98,10 @@ class SwitchFan(FanEntity, RestoreEntity):
         self.entity_ids = entity_ids
         self.entity_states = {}
         self.interlocked = interlocked
+        # When the fan last turned each switch off, to spot late device reports
+        self._turned_off_at: dict[str, datetime] = {}
+        # Pending checks of switches whose 'on' may be a late report
+        self._recheck_cancel: dict[str, Callable[[], None]] = {}
         # The most recent non-zero speed, used when turning on without a speed
         self._last_percentage: int | None = None
         self._attr_unique_id = unique_id
@@ -106,6 +115,10 @@ class SwitchFan(FanEntity, RestoreEntity):
 
         Batches entities by their domain to minimize service calls.
         """
+        if service_name == SERVICE_TURN_OFF:
+            now = dt_util.utcnow()
+            for entity_id in entity_ids:
+                self._turned_off_at[entity_id] = now
         groups = {}
         for entity_id in entity_ids:
             domain, *_ = entity_id.split(".", 1)
@@ -168,15 +181,60 @@ class SwitchFan(FanEntity, RestoreEntity):
         old_state = event.data["old_state"]
         new_state = event.data["new_state"]
         self.entity_states[entity_id] = new_state.state if new_state else None
-        if (
-            old_state is not None
-            and old_state.state == STATE_OFF
-            and new_state is not None
-            and new_state.state == STATE_ON
-        ):
-            self._turn_off_other_speeds(entity_id)
+        if new_state is None or new_state.state != STATE_ON:
+            self._cancel_recheck(entity_id)
+        elif old_state is not None and old_state.state == STATE_OFF:
+            if self._is_late_report(entity_id):
+                self._recheck_later(entity_id)
+            else:
+                self._turn_off_other_speeds(entity_id)
         self._remember_percentage()
         self.async_write_ha_state()
+
+    def _is_late_report(self, entity_id: str) -> bool:
+        """Return True if the fan turned this switch off moments ago.
+
+        A device can confirm a turn_off late: the switch shows off, then a late
+        report still says on, then off again. That late 'on' is not a press.
+        """
+        turned_off_at = self._turned_off_at.get(entity_id)
+        return (
+            turned_off_at is not None
+            and dt_util.utcnow() - turned_off_at < LATE_REPORT_WINDOW
+        )
+
+    @callback
+    def _recheck_later(self, entity_id: str) -> None:
+        """Check the switch again when the late-report window has passed.
+
+        If it is still on then, it was a real press, not a late report.
+        """
+        self._cancel_recheck(entity_id)
+        delay = (
+            self._turned_off_at[entity_id] + LATE_REPORT_WINDOW - dt_util.utcnow()
+        ).total_seconds()
+        self._recheck_cancel[entity_id] = async_call_later(
+            self.hass, max(delay, 0), partial(self._recheck, entity_id)
+        )
+
+    @callback
+    def _recheck(self, entity_id: str, _now: datetime) -> None:
+        """Treat a switch that is still on after the window as pressed."""
+        self._recheck_cancel.pop(entity_id, None)
+        if self.entity_states.get(entity_id) == STATE_ON:
+            self._turn_off_other_speeds(entity_id)
+
+    @callback
+    def _cancel_recheck(self, entity_id: str) -> None:
+        """Cancel a pending check of the switch, if any."""
+        if (cancel := self._recheck_cancel.pop(entity_id, None)) is not None:
+            cancel()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel pending checks when the fan is removed."""
+        for entity_id in list(self._recheck_cancel):
+            self._cancel_recheck(entity_id)
+        await super().async_will_remove_from_hass()
 
     @callback
     def _turn_off_other_speeds(self, entity_id: str) -> None:
