@@ -69,3 +69,32 @@ def get_interlocked_switches() -> list[InterlockedSwitch]:
     """Return the low, medium and high switches of one interlocked controller."""
     group: list[InterlockedSwitch] = []
     return [InterlockedSwitch(name, group) for name in ("low", "medium", "high")]
+
+
+class LaggySwitch(SwitchEntity):
+    """Speed switch whose device confirms a turn_off late.
+
+    Home Assistant first shows the switch off, then a late report from the
+    device still says on, then the device confirms off.
+    """
+
+    def __init__(self, name: str) -> None:
+        """Initialize the switch as off."""
+        self._attr_name = name
+        self._attr_is_on = False
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Turn the switch on."""
+        self._attr_is_on = True
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Turn the switch off, with a late 'on' report before the confirmation."""
+        for is_on in (False, True, False):
+            self._attr_is_on = is_on
+            self.async_write_ha_state()
+
+
+def get_laggy_switches() -> list[LaggySwitch]:
+    """Return low, medium and high switches with late turn_off reports."""
+    return [LaggySwitch(name) for name in ("low", "medium", "high")]

@@ -1,5 +1,8 @@
 """The tests for the switch fan platform."""
 
+from datetime import timedelta
+
+from freezegun.api import FrozenDateTimeFactory
 import pytest
 
 from homeassistant.components.fan import (
@@ -14,7 +17,7 @@ from homeassistant.components.switch import (
     SERVICE_TURN_OFF as SWITCH_SERVICE_TURN_OFF,
     SERVICE_TURN_ON as SWITCH_SERVICE_TURN_ON,
 )
-from custom_components.switch_fan.const import DOMAIN
+from custom_components.switch_fan.const import DOMAIN, LATE_REPORT_WINDOW
 from homeassistant.const import (
     ATTR_ENTITY_ID,
     STATE_OFF,
@@ -26,13 +29,16 @@ from homeassistant.setup import async_setup_component
 
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
+    async_fire_time_changed,
     mock_restore_cache,
     setup_test_component_platform,
 )
 from tests.helpers import (
     InterlockedSwitch,
+    LaggySwitch,
     MockSwitch,
     get_interlocked_switches,
+    get_laggy_switches,
 )
 
 SWITCH_FAN = "fan.my_switch_fan"
@@ -562,7 +568,7 @@ async def test_panel_press_turns_other_speeds_off(
     hass: HomeAssistant, mock_switch_entity_ids: list[str]
 ) -> None:
     """A speed turned on outside the fan turns the other speeds off."""
-    for active, percentage in ((0, 33), (1, 66), (2, 100), (0, 33)):
+    for active, percentage in ((0, 33), (1, 66), (2, 100)):
         await _press(hass, mock_switch_entity_ids[active])
 
         assert [
@@ -618,3 +624,87 @@ async def test_switch_back_from_unavailable_is_not_a_press(
 
     assert hass.states.get(low).state == STATE_ON
     assert hass.states.get(medium).state == STATE_ON
+
+
+def _speed_states(hass: HomeAssistant, entity_ids: list[str]) -> list[str]:
+    return [hass.states.get(entity_id).state for entity_id in entity_ids]
+
+
+@pytest.mark.parametrize("mock_switch_entities", [get_laggy_switches()])
+@pytest.mark.usefixtures("setup_hass")
+@pytest.mark.usefixtures("setup_config_entry")
+async def test_late_report_after_panel_press_keeps_new_speed(
+    hass: HomeAssistant, mock_switch_entities: list[LaggySwitch], mock_switch_entity_ids: list[str]
+) -> None:
+    """A late 'on' report of the old speed is not a press of that speed."""
+    low, medium, _ = mock_switch_entity_ids
+    await _press(hass, low)
+    await _press(hass, medium)
+
+    assert _speed_states(hass, mock_switch_entity_ids) == [STATE_OFF, STATE_ON, STATE_OFF]
+    assert hass.states.get(SWITCH_FAN).attributes.get(ATTR_PERCENTAGE) == 66
+
+
+@pytest.mark.parametrize("mock_switch_entities", [get_laggy_switches()])
+@pytest.mark.usefixtures("setup_hass")
+@pytest.mark.usefixtures("setup_config_entry")
+async def test_late_report_after_fan_speed_change_keeps_new_speed(
+    hass: HomeAssistant, mock_switch_entities: list[LaggySwitch], mock_switch_entity_ids: list[str]
+) -> None:
+    """A late 'on' report after a speed change through the fan is ignored too."""
+    for percentage in (33, 66):
+        await hass.services.async_call(
+            FAN_DOMAIN,
+            FAN_SERVICE_SET_PERCENTAGE,
+            {ATTR_ENTITY_ID: SWITCH_FAN, ATTR_PERCENTAGE: percentage},
+            blocking=True,
+        )
+        await hass.async_block_till_done()
+
+    assert _speed_states(hass, mock_switch_entity_ids) == [STATE_OFF, STATE_ON, STATE_OFF]
+    assert hass.states.get(SWITCH_FAN).attributes.get(ATTR_PERCENTAGE) == 66
+
+
+@pytest.mark.parametrize("mock_switch_entities", [get_laggy_switches()])
+@pytest.mark.usefixtures("setup_hass")
+@pytest.mark.usefixtures("setup_config_entry")
+async def test_press_after_late_report_window_is_a_press(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    mock_switch_entities: list[LaggySwitch],
+    mock_switch_entity_ids: list[str],
+) -> None:
+    """Once the window has passed, pressing the old speed again selects it."""
+    low, medium, _ = mock_switch_entity_ids
+    await _press(hass, low)
+    await _press(hass, medium)
+
+    freezer.tick(timedelta(seconds=LATE_REPORT_WINDOW.total_seconds() + 1))
+    await _press(hass, low)
+
+    assert _speed_states(hass, mock_switch_entity_ids) == [STATE_ON, STATE_OFF, STATE_OFF]
+    assert hass.states.get(SWITCH_FAN).attributes.get(ATTR_PERCENTAGE) == 33
+
+
+@pytest.mark.parametrize("mock_switch_entities", three_speeds_off())
+@pytest.mark.usefixtures("setup_hass")
+@pytest.mark.usefixtures("setup_config_entry")
+async def test_quick_re_press_takes_effect_after_window(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    mock_switch_entity_ids: list[str],
+) -> None:
+    """Re-pressing a speed the fan just turned off is a press once it stays on."""
+    low, medium, _ = mock_switch_entity_ids
+    await _press(hass, low)
+    await _press(hass, medium)  # the fan turns low off
+    await _press(hass, low)  # pressed again at once: might be a late report
+
+    assert _speed_states(hass, mock_switch_entity_ids) == [STATE_ON, STATE_ON, STATE_OFF]
+
+    freezer.tick(LATE_REPORT_WINDOW)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    assert _speed_states(hass, mock_switch_entity_ids) == [STATE_ON, STATE_OFF, STATE_OFF]
+    assert hass.states.get(SWITCH_FAN).attributes.get(ATTR_PERCENTAGE) == 33
